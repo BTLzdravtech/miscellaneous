@@ -2,7 +2,7 @@
 
 import { Component } from "@odoo/owl";
 import { _t } from "@web/core/l10n/translation";
-import { useOwnedDialogs } from "@web/core/utils/hooks";
+import { useOwnedDialogs, useService } from "@web/core/utils/hooks";
 import { CompanyDependentDialog } from "./company_dependent_dialog";
 
 /**
@@ -15,26 +15,36 @@ import { CompanyDependentDialog } from "./company_dependent_dialog";
  * Props:
  *   - fieldName  {string}       : nombre técnico del campo.
  *   - record     {Record}       : instancia del record del formulario.
- *   - isSpecific {boolean|null} : null = cargando, true = específico, false = fallback.
+ *   - isSpecific {boolean|null|undefined} : null = cargando, true = específico,
+ *                                 false = fallback, undefined = no aplica (ajustes).
  *   - onSaved    {Function}     : callback llamado tras guardar en el diálogo
  *                                 (el padre recarga el record y refresca cdState).
  */
 export class CompanyDependentButton extends Component {
     static template = "base_company_dependent.CompanyDependentButton";
     static props = {
-        fieldName: { type: String },
+        fieldName: { type: String, optional: true },
         fieldString: { type: String },
         required: { type: Boolean },
         record: { type: Object },
-        isSpecific: { validate: (v) => v === null || typeof v === "boolean" },
+        // Left undefined where no specific/default state applies (settings).
+        isSpecific: { validate: (v) => v === null || typeof v === "boolean", optional: true },
         onSaved: { type: Function, optional: true },
+        mode: { validate: (v) => v == null || typeof v === "string", optional: true },
+        // Settings only: the fields of the <setting> block that vary per
+        // company, already resolved, in view order.
+        fields: { type: Array, element: Object, optional: true },
     };
 
     setup() {
         this.addDialog = useOwnedDialogs();
+        this.notification = useService("notification");
     }
 
     get title() {
+        if (this.props.isSpecific === undefined) {
+            return _t("Values set here are company-specific. Click to manage.");
+        }
         if (this.props.isSpecific === null) {
             return _t("Loading company information…");
         }
@@ -43,7 +53,19 @@ export class CompanyDependentButton extends Component {
             : _t("Default value (fallback). Click to manage.");
     }
 
+    _notifyNotManageable() {
+        this.notification.add(
+            _t("These values are company-specific. Switch company to see or edit values for other companies."),
+            { type: "info" },
+        );
+    }
+
     async onClick() {
+        const fields = this.props.fields;
+        if (!this.props.fieldName && !(fields && fields.length)) {
+            this._notifyNotManageable();
+            return;
+        }
         // Cerrar cualquier AutoComplete/dropdown abierto en el formulario antes
         // de guardar, para evitar que el dropdown del campo aparezca detrás del diálogo.
         if (document.activeElement && document.activeElement !== document.body) {
@@ -58,9 +80,11 @@ export class CompanyDependentButton extends Component {
         this.addDialog(CompanyDependentDialog, {
             fieldName: this.props.fieldName,
             fieldString: this.props.fieldString,
+            fields,
             required: this.props.required,
             resId,
             resModel,
+            mode: this.props.mode || null,
             onSaved: async () => {
                 await this.props.record.load();
                 if (this.props.onSaved) {
