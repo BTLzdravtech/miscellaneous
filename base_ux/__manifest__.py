@@ -19,7 +19,7 @@
 ##############################################################################
 {
     "name": "Base UX",
-    "version": "18.0.4.1.0",
+    "version": "18.0.4.2.0",
     "category": "Base",
     "sequence": 14,
     "summary": "",
@@ -37,6 +37,11 @@
         "views/res_company_view.xml",
         "views/base_partner_merge_view.xml",
     ],
+    "assets": {
+        "web.assets_backend": [
+            "base_ux/static/src/core/errors/session_expired_download_handler.js",
+        ],
+    },
     "demo": [],
     "test": [],
     "installable": True,
