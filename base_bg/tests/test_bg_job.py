@@ -7,6 +7,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import psycopg2
+import psycopg2.errorcodes
 from markupsafe import Markup
 from odoo import fields, tools
 from odoo.addons.base_bg.models.base_bg import BaseBg
@@ -470,6 +471,44 @@ class TestBgJob(TransactionCase):
 
         mock_method.assert_called_once()
         mock_notify.assert_not_called()
+
+    def test_run_retries_saving_the_error_on_concurrency(self):
+        """A concurrent write while saving a job's error retries the save instead of leaving the job running."""
+        target_job = self._create_job(name="Concurrency Target")
+        runner_job = self._create_job(
+            name="Concurrency Runner",
+            model="bg.job",
+            method="dummy_fail_method",
+            state="running",
+            max_retries=3,
+            kwargs_json={"_record_ids": [target_job.id]},
+        )
+        handle_job_error = type(runner_job)._handle_job_error
+        errors = []
+
+        class Collision(psycopg2.errors.SerializationFailure):
+            pgcode = psycopg2.errorcodes.SERIALIZATION_FAILURE  # retrying logs it; a hand-built error has none
+
+        def collide_once(job, error):
+            errors.append(error)
+            if len(errors) == 1:
+                raise Collision("could not serialize access due to concurrent update")
+            return handle_job_error(job, error)
+
+        with (
+            patch.object(type(target_job), "dummy_fail_method", create=True, side_effect=ValueError("boom")),
+            patch.object(type(runner_job), "_handle_job_error", autospec=True, side_effect=collide_once),
+            patch.object(self.env.cr, "commit"),
+            patch.object(self.env.cr, "rollback"),
+            patch("odoo.service.model.time.sleep"),
+            patch("odoo.addons.base_bg.models.bg_job._logger.warning"),
+        ):
+            runner_job.run()
+
+        self.assertEqual(len(errors), 2, "the error is saved again after the collision")
+        self.assertTrue(all(isinstance(error, ValueError) for error in errors))
+        self.assertEqual(runner_job.state, "enqueued")
+        self.assertEqual(runner_job.retry_count, 1)
 
     def test_bg_enqueue_applies_custom_priority(self):
         """bg_enqueue must propagate the provided priority into bg.job."""
@@ -1069,6 +1108,36 @@ class TestBgJob(TransactionCase):
             deleted, more = self.BgJob._gc_finished_jobs(limit=1)
             self.assertLessEqual(deleted, 1)
         self.assertFalse(jobs.exists())
+
+    def test_fail_notification_error_keeps_job_failed_and_cancels_batch(self):
+        """A notification error in fail() must not undo the failure nor skip the batch cancel."""
+        batch_key = str(uuid4())
+        partner = self.env["res.partner"].create({"name": "Failing Job Partner"})
+        job1 = self._create_job(
+            name="Failing Job",
+            batch_key=batch_key,
+            state="running",
+            method="no_such_method",
+            kwargs_json={"_record_ids": [partner.id]},
+            max_retries=1,
+        )
+        job2 = self._create_job(name="Next Job", batch_key=batch_key, state="waiting")
+        job1.next_job_id = job2.id
+
+        with (
+            patch.object(type(job1), "_notify_user", side_effect=AccessError("no access to discuss.channel")),
+            patch.object(BaseBg, "_trigger_crons"),
+            patch.object(self.env.cr, "commit"),
+            patch.object(self.env.cr, "rollback"),
+            patch("odoo.addons.base_bg.models.bg_job._logger.error"),
+            self.assertLogs("odoo.addons.base_bg.models.bg_job", level="WARNING") as logs,
+        ):
+            job1.run()
+
+        self.assertEqual(job1.state, "failed")
+        self.assertEqual(job1.retry_count, 1)
+        self.assertEqual(job2.state, "canceled")
+        self.assertIn("notification failed", logs.output[0])
 
     def test_run_notification_failure_keeps_job_done(self):
         """A failed notification must not roll back nor retry a job that already finished."""
